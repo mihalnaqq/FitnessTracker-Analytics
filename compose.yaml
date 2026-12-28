@@ -1,0 +1,124 @@
+name: fitness-course
+
+x-superset: &superset
+  image: fitness-course-bi:local
+  build: ./bi
+  environment: &bi-env
+    SUPERSET_CONFIG_PATH: /app/config/superset_config.py
+    SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?Run python scripts/setup.py}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+  volumes:
+    - ./bi:/app/config:ro
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:25.3
+    environment:
+      CLICKHOUSE_DB: fitness
+      CLICKHOUSE_USER: tracker
+      CLICKHOUSE_PASSWORD: ${CH_PASSWORD:?Run python scripts/setup.py}
+    ports:
+      - "127.0.0.1:18123:8123"
+    volumes:
+      - ch_data:/var/lib/clickhouse
+      - ./sql/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user tracker --password \"$$CLICKHOUSE_PASSWORD\" --query 'EXISTS TABLE fitness.mv_daily_user' | grep -qx 1"]
+      interval: 5s
+      timeout: 4s
+      retries: 25
+    restart: unless-stopped
+
+  generator:
+    build: ./generator
+    environment:
+      CH_PASSWORD: ${CH_PASSWORD}
+      GENERATOR_USERS: ${GENERATOR_USERS:-24}
+      GENERATOR_SEED: ${GENERATOR_SEED:-42}
+      GENERATOR_BACKFILL_DAYS: ${GENERATOR_BACKFILL_DAYS:-2}
+      GENERATOR_BATCH_SIZE: ${GENERATOR_BATCH_SIZE:-500}
+      GENERATOR_INTERVAL_SECONDS: ${GENERATOR_INTERVAL_SECONDS:-5}
+      GENERATOR_ANOMALY_RATE: ${GENERATOR_ANOMALY_RATE:-0.006}
+      GENERATOR_MAX_RETRIES: ${GENERATOR_MAX_RETRIES:-6}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    restart: unless-stopped
+
+  jupyter:
+    image: fitness-course-lab:local
+    build: ./lab
+    environment:
+      CH_PASSWORD: ${CH_PASSWORD}
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:?Run python scripts/setup.py}
+    ports:
+      - "127.0.0.1:18888:8888"
+    volumes:
+      - ./notebooks:/home/student/work
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8888/login')"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: superset
+      POSTGRES_USER: superset
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Run python scripts/setup.py}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U superset -d superset"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
+  superset-bootstrap:
+    <<: *superset
+    environment:
+      <<: *bi-env
+      CH_PASSWORD: ${CH_PASSWORD}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?Run python scripts/setup.py}
+    command: ["sh", "-ec", "superset db upgrade && superset init && python /app/config/provision.py"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  superset:
+    <<: *superset
+    command: ["gunicorn", "-b", "0.0.0.0:8088", "-w", "2", "--timeout", "120", "superset.app:create_app()"]
+    ports:
+      - "127.0.0.1:18088:8088"
+    depends_on:
+      superset-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8088/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+volumes:
+  ch_data:
+  pg_data:
